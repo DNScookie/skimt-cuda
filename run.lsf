@@ -1,0 +1,17 @@
+#!/bin/bash
+#BSUB -J chernov_stage4
+#BSUB -q normal
+#BSUB -n 20
+#BSUB -R "span[hosts=1]"
+#BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"
+#BSUB -gpu "num=2:mode=exclusive_process"
+#BSUB -x
+#BSUB -W 00:40
+#BSUB -oo cuda.%J.out
+#BSUB -eo cuda.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.OpenMPI-2.1.3
+make all
+nvcc -O3 -arch=sm_35 -ccbin=mpicc --fmad=false -c gpu.cu -o gpu-sm35.o
+python3 check.py
+python3 benchmark.py
