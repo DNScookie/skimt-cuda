@@ -1,6 +1,6 @@
 #!/bin/bash
 #BSUB -J chernov_overlap
-#BSUB -q normal
+#BSUB -q short
 #BSUB -n 2
 #BSUB -R "span[hosts=1]"
 #BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"

@@ -5,6 +5,7 @@ import math
 import os
 import random
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -55,7 +56,7 @@ def expected_errors(n, length):
         mode.append(2*mode[-1]-mode[-2]+tau**2*eigen*mode[-1])
     return [abs(x-math.cos(math.pi*math.sqrt(6)/length*s*tau)) for s,x in enumerate(mode)]
 
-ranks = (len(hosts), 2*len(hosts))
+ranks = (len(hosts),) if '--one-per-node' in sys.argv[1:] else (len(hosts), 2*len(hosts))
 validation = []
 with tempfile.TemporaryDirectory(dir='.') as tmp:
     for lengths in [(1.,)*3, (0.7,1.3,2.1)]:

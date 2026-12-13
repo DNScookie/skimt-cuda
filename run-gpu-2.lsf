@@ -1,6 +1,6 @@
 #!/bin/bash
 #BSUB -J chernov_overlap
-#BSUB -q normal
+#BSUB -q short
 #BSUB -n 4
 #BSUB -R "span[ptile=2]"
 #BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"

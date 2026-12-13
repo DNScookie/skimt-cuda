@@ -1,0 +1,14 @@
+#!/bin/bash
+#BSUB -J chernov_overlap_2gpu
+#BSUB -q short
+#BSUB -n 2
+#BSUB -R "span[ptile=1]"
+#BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"
+#BSUB -gpu "num=1:mode=exclusive_process"
+#BSUB -W 00:08
+#BSUB -oo overlap.%J.out
+#BSUB -eo overlap.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.OpenMPI-2.1.3
+make wave_mpi wave_cuda
+python3 benchmark_gpu.py --one-per-node
