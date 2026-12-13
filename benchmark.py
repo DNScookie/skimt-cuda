@@ -18,11 +18,11 @@ metadata = dict(jobid=os.environ['LSB_JOBID'], hosts=hosts, steps=steps, tau=tau
                                for p in ('wave.c','wave_mpi.c','wave_serial.c','wave_hybrid.c','gpu.cu','gpu.h','timing.h','Makefile')})
 
 def run(mode, p, threads, n, length):
-    cores = 'none' if mode == 'omp' else 'core'
-    binary = 'serial' if mode == 'omp' else mode
-    cmd = ['mpirun','-np',str(p),'--bind-to',cores,'./wave_'+binary,str(n),str(steps)]
-    if mode == 'omp':
-        cmd[cmd.index('./wave_serial')] = './wave_omp'
+    cmd = ['./wave_'+mode,str(n),str(steps)]
+    if mode == 'serial':
+        cmd = ['taskset','-c',str(min(os.sched_getaffinity(0)))] + cmd
+    elif mode != 'omp':
+        cmd = ['mpirun','-np',str(p),'--bind-to','core'] + cmd
     cmd += [repr(length)]*3+[repr(tau)]
     env = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_DYNAMIC='FALSE',
                OMP_PLACES='cores' if mode == 'omp' else 'threads', OMP_PROC_BIND='spread')
