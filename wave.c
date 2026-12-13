@@ -17,29 +17,45 @@ static void check_gpu(int success, MPI_Comm comm) {
     }
 }
 
-static void exchange(Gpu *gpu, const int size[3], int neighbors[3][2], MPI_Comm comm,
-                     double *send_low, double *send_high, double *recv_low, double *recv_high,
-                     double *exchange_time) {
+typedef struct {
+    double *send_low, *send_high, *recv_low, *recv_high;
+    int count, low, high;
+} Halo;
+
+static int start_exchange(Gpu *gpu, Halo halo[3], MPI_Comm comm, MPI_Request requests[12],
+                          double *post_time) {
+    int pending = 0;
     for (int d = 0; d < 3; d++) {
-        int low = neighbors[d][0], high = neighbors[d][1];
-        if (low == MPI_PROC_NULL && high == MPI_PROC_NULL) continue;
+        Halo h = halo[d];
+        if (h.low == MPI_PROC_NULL && h.high == MPI_PROC_NULL) continue;
+        check_gpu(gpu_pack(gpu, d, h.low == MPI_PROC_NULL ? NULL : h.send_low,
+                                  h.high == MPI_PROC_NULL ? NULL : h.send_high), comm);
+    }
+    double start = wall_time();
+    for (int d = 0; d < 3; d++) {
+        Halo h = halo[d];
+        if (h.high != MPI_PROC_NULL)
+            MPI_Irecv(h.recv_high, h.count, MPI_DOUBLE, h.high, 2*d, comm, &requests[pending++]);
+        if (h.low != MPI_PROC_NULL)
+            MPI_Irecv(h.recv_low, h.count, MPI_DOUBLE, h.low, 2*d+1, comm, &requests[pending++]);
+    }
+    for (int d = 0; d < 3; d++) {
+        Halo h = halo[d];
+        if (h.low != MPI_PROC_NULL)
+            MPI_Isend(h.send_low, h.count, MPI_DOUBLE, h.low, 2*d, comm, &requests[pending++]);
+        if (h.high != MPI_PROC_NULL)
+            MPI_Isend(h.send_high, h.count, MPI_DOUBLE, h.high, 2*d+1, comm, &requests[pending++]);
+    }
+    *post_time += wall_time() - start;
+    return pending;
+}
 
-        int rows = (d == 0) ? size[1] : size[0];
-        int columns = (d == 2) ? size[1] : size[2];
-        int count = rows * columns;
-
-        check_gpu(gpu_pack(gpu, d, low == MPI_PROC_NULL ? NULL : send_low,
-                                        high == MPI_PROC_NULL ? NULL : send_high), comm);
-        double started = wall_time();
-        MPI_Sendrecv(send_low, count, MPI_DOUBLE, low, 2 * d,
-                     recv_high, count, MPI_DOUBLE, high, 2 * d,
-                     comm, MPI_STATUS_IGNORE);
-        MPI_Sendrecv(send_high, count, MPI_DOUBLE, high, 2 * d + 1,
-                     recv_low, count, MPI_DOUBLE, low, 2 * d + 1,
-                     comm, MPI_STATUS_IGNORE);
-        *exchange_time += wall_time() - started;
-        check_gpu(gpu_unpack(gpu, d, low == MPI_PROC_NULL ? NULL : recv_low,
-                                    high == MPI_PROC_NULL ? NULL : recv_high), comm);
+static void unpack_halos(Gpu *gpu, Halo halo[3], MPI_Comm comm) {
+    for (int d = 0; d < 3; d++) {
+        Halo h = halo[d];
+        if (h.low == MPI_PROC_NULL && h.high == MPI_PROC_NULL) continue;
+        check_gpu(gpu_unpack(gpu, d, h.low == MPI_PROC_NULL ? NULL : h.recv_low,
+                                    h.high == MPI_PROC_NULL ? NULL : h.recv_high), comm);
     }
 }
 
@@ -142,14 +158,24 @@ int main(int argc, char **argv) {
     double *sy = malloc(size[1] * sizeof(double));
     double *sz = malloc(size[2] * sizeof(double));
     double *errors = malloc((steps + 1) * sizeof(double));
-    double *send_low = malloc(face * sizeof(double));
-    double *send_high = malloc(face * sizeof(double));
-    double *recv_low = malloc(face * sizeof(double));
-    double *recv_high = malloc(face * sizeof(double));
+    double *send_low = malloc(3 * (size_t)face * sizeof(double));
+    double *send_high = malloc(3 * (size_t)face * sizeof(double));
+    double *recv_low = malloc(3 * (size_t)face * sizeof(double));
+    double *recv_high = malloc(3 * (size_t)face * sizeof(double));
     if (!field || !sx || !sy || !sz || !errors || !send_low || !send_high || !recv_low || !recv_high) {
         fprintf(stderr, "Memory allocation failed\n");
         MPI_Abort(comm, 1);
     }
+
+    Halo halo[3];
+    for (int d = 0; d < 3; d++) {
+        size_t offset = (size_t)d * face;
+        int rows = d == 0 ? size[1] : size[0];
+        int columns = d == 2 ? size[1] : size[2];
+        halo[d] = (Halo){send_low + offset, send_high + offset, recv_low + offset,
+                         recv_high + offset, rows * columns, neighbors[d][0], neighbors[d][1]};
+    }
+    int overlap = getenv("WAVE_NO_OVERLAP") == NULL;
 
     for (int i = 0; i < size[0]; i++) sx[i] = sin(pi * (start[0] + i) / n);
     for (int j = 0; j < size[1]; j++) sy[j] = sin(pi * (start[1] + j) / n);
@@ -176,16 +202,41 @@ int main(int argc, char **argv) {
     if (argc != 8) { free(field); field = NULL; }
     double maximum = 0, elapsed = 0;
     double init = 0, update_time = 0, error_time = 0, exchange_time = 0, reduce_time = 0;
-    double phase_start = 0;
+    double phase_start = 0, post_time = 0, wait_time = 0, concurrent_time = 0;
+    int concurrent_steps = 0;
     errors[0] = 0;
     MPI_Barrier(comm);
     double timer = MPI_Wtime();
     init = wall_time() - started;
 
     for (int step = 1; step <= steps; step++) {
-        exchange(gpu, size, neighbors, comm, send_low, send_high, recv_low, recv_high, &exchange_time);
+        MPI_Request requests[12];
+        int pending = start_exchange(gpu, halo, comm, requests, &post_time);
+        if (overlap)
+            check_gpu(gpu_start_interior(gpu, step == 1, ix, iy, iz, tau2), comm);
+
+        double wait_start = wall_time(), concurrent = 0;
+        if (overlap && pending) {
+            int complete = 0, ready = 0;
+            // Keep driving MPI progress on the host while the CUDA stream runs.
+            do {
+                MPI_Testall(pending, requests, &complete, MPI_STATUSES_IGNORE);
+                check_gpu(gpu_interior_ready(gpu, &ready), comm);
+                if (!complete && !ready) concurrent = wall_time() - wait_start;
+            } while (!complete && !ready);
+        }
+        MPI_Waitall(pending, requests, MPI_STATUSES_IGNORE);
+        wait_time += wall_time() - wait_start;
+        concurrent_time += concurrent;
+        if (concurrent > 0) concurrent_steps++;
+
+        if (!overlap)
+            check_gpu(gpu_start_interior(gpu, step == 1, ix, iy, iz, tau2), comm);
+        check_gpu(gpu_finish_interior(gpu), comm);
+        unpack_halos(gpu, halo, comm);
+        check_gpu(gpu_update_boundary(gpu, step == 1, ix, iy, iz, tau2), comm);
         double error, factor = cos(omega * step * tau);
-        check_gpu(gpu_step(gpu, step == 1, ix, iy, iz, tau2, factor, &error), comm);
+        check_gpu(gpu_measure(gpu, factor, &error), comm);
         phase_start = wall_time();
         MPI_Allreduce(&error, &errors[step], 1, MPI_DOUBLE, MPI_MAX, comm);
         reduce_time += wall_time() - phase_start;
@@ -207,6 +258,12 @@ int main(int argc, char **argv) {
     unsigned long long bytes[3] = {timing.bytes, timing.free_before, timing.total_memory};
     unsigned long long max_bytes[3];
     MPI_Reduce(bytes, max_bytes, 3, MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, comm);
+    exchange_time = post_time + wait_time;
+    double overlap_local[6] = {post_time, wait_time, concurrent_time, concurrent_steps,
+                               timing.interior, timing.boundary}, overlap_max[6];
+    MPI_Reduce(overlap_local, overlap_max, 6, MPI_DOUBLE, MPI_MAX, 0, comm);
+    int nodes, leader = device == 0;
+    MPI_Reduce(&leader, &nodes, 1, MPI_INT, MPI_SUM, 0, comm);
     double phase[10] = {init, update_time, error_time, exchange_time, reduce_time, pack, unpack, h2d, d2h, 0}, max_phase[10];
     double shutdown_started = wall_time();
     gpu_destroy(gpu);
@@ -234,6 +291,10 @@ int main(int argc, char **argv) {
         printf("  \"time\": %.9f,\n",         elapsed);
         printf("  \"error_final\": %.17g,\n", errors[steps]);
         printf("  \"error_max\": %.17g,\n",   maximum);
+        printf("  \"nodes\": %d,\n", nodes);
+        printf("  \"overlap_enabled\": %s,\n", overlap ? "true" : "false");
+        printf("  \"overlap\": {\"post\": %.9f, \"wait\": %.9f, \"concurrent\": %.9f, \"steps\": %.0f, \"interior\": %.9f, \"boundary\": %.9f},\n",
+               overlap_max[0], overlap_max[1], overlap_max[2], overlap_max[3], overlap_max[4], overlap_max[5]);
         printf("  \"gpu_memory\": [%llu, %llu, %llu],\n", max_bytes[0], max_bytes[1], max_bytes[2]);
         printf("  \"profile\": {\"init\": %.9f, \"update\": %.9f, \"error\": %.9f, \"exchange\": %.9f, \"reduce\": %.9f, \"pack\": %.9f, \"unpack\": %.9f, \"h2d\": %.9f, \"d2h\": %.9f, \"finish\": %.9f},\n", max_phase[0], max_phase[1], max_phase[2], max_phase[3], max_phase[4], max_phase[5], max_phase[6], max_phase[7], max_phase[8], max_phase[9]);
         printf("  \"errors\": [");

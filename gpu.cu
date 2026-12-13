@@ -14,6 +14,7 @@ struct Gpu {
     double *low, *high, *maxima, *error;
     int blocks, measure_blocks;
     GpuTiming timing;
+    cudaEvent_t interior_start, interior_end;
 };
 
 static cudaError_t status = cudaSuccess;
@@ -55,6 +56,7 @@ Gpu *gpu_create(int device, const int size[3], const double *initial,
                                          + 2*max_face + warps*(gpu->measure_blocks + 1));
 
     if (!ok(cudaMemGetInfo(&gpu->timing.free_before, &gpu->timing.total_memory))
+        || !ok(cudaEventCreate(&gpu->interior_start)) || !ok(cudaEventCreate(&gpu->interior_end))
         || !allocate(&gpu->prev,g.count) || !allocate(&gpu->curr,g.count) || !allocate(&gpu->next,g.count)
         || !allocate(&gpu->sx,g.nx) || !allocate(&gpu->sy,g.ny) || !allocate(&gpu->sz,g.nz)
         || !allocate(&gpu->low,max_face) || !allocate(&gpu->high,max_face)
@@ -120,17 +122,71 @@ int gpu_unpack(Gpu *gpu, int axis, const double *low, const double *high) {
     return finish_kernel(start,gpu->timing.unpack);
 }
 
-static __global__ void update(Grid g, const double *prev, const double *curr, double *next,
+struct Box {
+    int x, y, z, nx, ny, nz;
+};
+
+static __global__ void update(Grid g, Box box, const double *prev, const double *curr, double *next,
                               int first, double ix, double iy, double iz, double tau2) {
-    size_t t=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
-    if (t>=g.interior) return;
-    int k=t%g.nz, j=(t/g.nz)%g.ny, i=t/((size_t)g.ny*g.nz);
-    size_t q=(i+1)*g.plane+(j+1)*g.row+k+1;
+    unsigned t=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned count=(unsigned)box.nx*box.ny*box.nz;
+    if (t>=count) return;
+    unsigned row=t/box.nz;
+    int k=t%box.nz+box.z, j=row%box.ny+box.y, i=row/box.ny+box.x;
+    size_t q=i*g.plane+j*g.row+k;
     double u=curr[q];
     double lap=(curr[q-g.plane]-2*u+curr[q+g.plane])*ix
               +(curr[q-g.row]-2*u+curr[q+g.row])*iy
               +(curr[q-1]-2*u+curr[q+1])*iz;
     next[q]=first ? u+0.5*tau2*lap : 2*u-prev[q]+tau2*lap;
+}
+
+static bool launch_box(Gpu *gpu, Box box, int first, double ix, double iy, double iz, double tau2) {
+    if (box.nx <= 0 || box.ny <= 0 || box.nz <= 0) return true;
+    unsigned count=(unsigned)box.nx*box.ny*box.nz;
+    update<<<(count+block_size-1)/block_size,block_size>>>(gpu->g,box,gpu->prev,
+        gpu->curr,gpu->next,first,ix,iy,iz,tau2);
+    return ok(cudaGetLastError());
+}
+
+int gpu_start_interior(Gpu *gpu, int first, double ix, double iy, double iz, double tau2) {
+    Grid g=gpu->g;
+    Box inner={2,2,2,g.nx-2,g.ny-2,g.nz-2};
+    return ok(cudaEventRecord(gpu->interior_start))
+        && launch_box(gpu,inner,first,ix,iy,iz,tau2)
+        && ok(cudaEventRecord(gpu->interior_end));
+}
+
+int gpu_interior_ready(Gpu *gpu, int *ready) {
+    cudaError_t result=cudaEventQuery(gpu->interior_end);
+    *ready=result==cudaSuccess;
+    return result==cudaErrorNotReady || ok(result);
+}
+
+int gpu_finish_interior(Gpu *gpu) {
+    float ms=0;
+    if (!ok(cudaEventSynchronize(gpu->interior_end))
+        || !ok(cudaEventElapsedTime(&ms,gpu->interior_start,gpu->interior_end))) return 0;
+    gpu->timing.interior+=ms*1e-3;
+    gpu->timing.update+=ms*1e-3;
+    return 1;
+}
+
+int gpu_update_boundary(Gpu *gpu, int first, double ix, double iy, double iz, double tau2) {
+    Grid g=gpu->g;
+    // Each face excludes the edges already covered by the preceding axes.
+    Box faces[]={
+        {1,1,1,1,g.ny,g.nz}, {g.nx,1,1,g.nx>1,g.ny,g.nz},
+        {2,1,1,g.nx-2,1,g.nz}, {2,g.ny,1,g.nx-2,g.ny>1,g.nz},
+        {2,2,1,g.nx-2,g.ny-2,1}, {2,2,g.nz,g.nx-2,g.ny-2,g.nz>1}
+    };
+    double elapsed=0, start=wall_time();
+    for (unsigned i=0; i<sizeof(faces)/sizeof(faces[0]); i++)
+        if (!launch_box(gpu,faces[i],first,ix,iy,iz,tau2)) return 0;
+    if (!finish_kernel(start,elapsed)) return 0;
+    gpu->timing.boundary+=elapsed;
+    gpu->timing.update+=elapsed;
+    return 1;
 }
 
 static __device__ void store_warp_max(double value, double *out) {
@@ -158,12 +214,8 @@ static __global__ void finish_max(const double *maxima, int count, double *out) 
     store_warp_max(value,out);
 }
 
-int gpu_step(Gpu *gpu, int first, double ix, double iy, double iz,
-             double tau2, double factor, double *error) {
+int gpu_measure(Gpu *gpu, double factor, double *error) {
     double start = wall_time();
-    update<<<gpu->blocks,block_size>>>(gpu->g,gpu->prev,gpu->curr,gpu->next,first,ix,iy,iz,tau2);
-    if (!finish_kernel(start,gpu->timing.update)) return 0;
-    start = wall_time();
     measure<<<gpu->measure_blocks,block_size>>>(gpu->g,gpu->next,gpu->sx,gpu->sy,gpu->sz,factor,gpu->maxima);
     if (!ok(cudaGetLastError())) return 0;
     finish_max<<<1,block_size>>>(gpu->maxima,gpu->measure_blocks*warps,gpu->error);
@@ -181,6 +233,8 @@ int gpu_read(Gpu *gpu, double *field) { return transfer(gpu,field,gpu->curr,gpu-
 GpuTiming gpu_timing(const Gpu *gpu) { return gpu->timing; }
 
 void gpu_destroy(Gpu *gpu) {
+    if (gpu->interior_start) cudaEventDestroy(gpu->interior_start);
+    if (gpu->interior_end) cudaEventDestroy(gpu->interior_end);
     cudaFree(gpu->prev); cudaFree(gpu->curr); cudaFree(gpu->next);
     cudaFree(gpu->sx); cudaFree(gpu->sy); cudaFree(gpu->sz);
     cudaFree(gpu->low); cudaFree(gpu->high); cudaFree(gpu->maxima); cudaFree(gpu->error);

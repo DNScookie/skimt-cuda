@@ -1,0 +1,16 @@
+#!/bin/bash
+#BSUB -J chernov_overlap
+#BSUB -q normal
+#BSUB -n 2
+#BSUB -R "span[hosts=1]"
+#BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"
+#BSUB -gpu "num=2:mode=exclusive_process"
+#BSUB -x
+#BSUB -W 00:12
+#BSUB -oo overlap.%J.out
+#BSUB -eo overlap.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.OpenMPI-2.1.3
+make wave_mpi wave_cuda
+nvcc -O3 -arch=sm_35 -ccbin=mpicc --fmad=false -c gpu.cu -o gpu-sm35.o
+python3 benchmark_gpu.py
