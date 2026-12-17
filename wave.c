@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
     if (argc != 8) { free(field); field = NULL; }
     double maximum = 0, elapsed = 0;
     double init = 0, update_time = 0, error_time = 0, exchange_time = 0, reduce_time = 0;
-    double phase_start = 0, post_time = 0, wait_time = 0, concurrent_time = 0;
+    double post_time = 0, wait_time = 0, concurrent_time = 0;
     int concurrent_steps = 0;
     errors[0] = 0;
     MPI_Barrier(comm);
@@ -237,13 +237,23 @@ int main(int argc, char **argv) {
         check_gpu(gpu_update_boundary(gpu, step == 1, ix, iy, iz, tau2), comm);
         double error, factor = cos(omega * step * tau);
         check_gpu(gpu_measure(gpu, factor, &error), comm);
-        phase_start = wall_time();
-        MPI_Allreduce(&error, &errors[step], 1, MPI_DOUBLE, MPI_MAX, comm);
-        reduce_time += wall_time() - phase_start;
-        if (errors[step] > maximum) maximum = errors[step];
+        errors[step] = error;
     }
 
     double local_time = MPI_Wtime() - timer;
+    double arrival_start = wall_time();
+    MPI_Barrier(comm);
+    double arrival = wall_time() - arrival_start, max_arrival;
+    double reduction_start = wall_time();
+    if (rank == 0)
+        MPI_Reduce(MPI_IN_PLACE, errors, steps + 1, MPI_DOUBLE, MPI_MAX, 0, comm);
+    else
+        MPI_Reduce(errors, NULL, steps + 1, MPI_DOUBLE, MPI_MAX, 0, comm);
+    reduce_time += wall_time() - reduction_start;
+    if (rank == 0)
+        for (int step = 1; step <= steps; step++)
+            if (errors[step] > maximum) maximum = errors[step];
+    MPI_Reduce(&arrival, &max_arrival, 1, MPI_DOUBLE, MPI_MAX, 0, comm);
     MPI_Reduce(&local_time, &elapsed, 1, MPI_DOUBLE, MPI_MAX, 0, comm);
     if (field) {
         check_gpu(gpu_read(gpu, field), comm);
@@ -288,6 +298,7 @@ int main(int argc, char **argv) {
         printf("  \"tau\": %.17g,\n",         tau);
         printf("  \"total\": %.9f,\n", total);
         printf("  \"finalize_mpi\": %.9f,\n", finalize);
+        printf("  \"arrival_wait\": %.9f,\n", max_arrival);
         printf("  \"time\": %.9f,\n",         elapsed);
         printf("  \"error_final\": %.17g,\n", errors[steps]);
         printf("  \"error_max\": %.17g,\n",   maximum);

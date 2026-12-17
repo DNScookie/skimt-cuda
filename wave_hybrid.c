@@ -240,10 +240,7 @@ int main(int argc, char **argv) {
 #pragma omp master
             {
                 error_time += wall_time() - phase_start;
-                phase_start = wall_time();
-                MPI_Allreduce(&error, &errors[step], 1, MPI_DOUBLE, MPI_MAX, comm);
-                reduce_time += wall_time() - phase_start;
-                if (errors[step] > maximum) maximum = errors[step];
+                errors[step] = error;
                 double *tmp = prev; prev = curr; curr = next; next = tmp;
             }
         }
@@ -251,6 +248,19 @@ int main(int argc, char **argv) {
         local_time = MPI_Wtime() - timer;
     }
 
+    double arrival_start = wall_time();
+    MPI_Barrier(comm);
+    double arrival = wall_time() - arrival_start, max_arrival;
+    double reduction_start = wall_time();
+    if (rank == 0)
+        MPI_Reduce(MPI_IN_PLACE, errors, steps + 1, MPI_DOUBLE, MPI_MAX, 0, comm);
+    else
+        MPI_Reduce(errors, NULL, steps + 1, MPI_DOUBLE, MPI_MAX, 0, comm);
+    reduce_time += wall_time() - reduction_start;
+    if (rank == 0)
+        for (int step = 1; step <= steps; step++)
+            if (errors[step] > maximum) maximum = errors[step];
+    MPI_Reduce(&arrival, &max_arrival, 1, MPI_DOUBLE, MPI_MAX, 0, comm);
     MPI_Reduce(&local_time, &elapsed, 1, MPI_DOUBLE, MPI_MAX, 0, comm);
     MPI_Reduce(&threads, &min_threads, 1, MPI_INT, MPI_MIN, 0, comm);
     MPI_Reduce(&threads, &max_threads, 1, MPI_INT, MPI_MAX, 0, comm);
@@ -282,6 +292,7 @@ int main(int argc, char **argv) {
         printf("  \"tau\": %.17g,\n",         tau);
         printf("  \"total\": %.9f,\n", total);
         printf("  \"finalize_mpi\": %.9f,\n", finalize);
+        printf("  \"arrival_wait\": %.9f,\n", max_arrival);
         printf("  \"time\": %.9f,\n",         elapsed);
         printf("  \"error_final\": %.17g,\n", errors[steps]);
         printf("  \"error_max\": %.17g,\n",   maximum);

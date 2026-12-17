@@ -1,0 +1,14 @@
+#!/bin/bash
+#BSUB -J chernov_cpu_check
+#BSUB -q short
+#BSUB -n 20
+#BSUB -R "span[hosts=1]"
+#BSUB -m "polus-c3-ib.bmc.hpc.cs.msu.ru polus-c4-ib.bmc.hpc.cs.msu.ru"
+#BSUB -x
+#BSUB -W 00:30
+#BSUB -oo revision.%J.out
+#BSUB -eo revision.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.OpenMPI-2.1.3
+make wave_serial wave_omp wave_mpi wave_hybrid
+python3 revision_benchmark.py
